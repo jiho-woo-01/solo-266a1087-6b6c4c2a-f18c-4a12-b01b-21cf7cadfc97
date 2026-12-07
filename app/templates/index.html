@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>组播转发联调页</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0;
+         background: #0f1420; color: #dbe2f0; font-size: 14px; }
+  header { padding: 12px 20px; background: #171f33; border-bottom: 1px solid #2a3550;
+           display: flex; gap: 24px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  header .kv { color: #8fa1c4; }
+  header .kv b { color: #cfe0ff; }
+  main { padding: 16px 20px; display: grid; gap: 16px; }
+  section { background: #171f33; border: 1px solid #2a3550; border-radius: 8px; padding: 14px 16px; }
+  section h2 { margin: 0 0 10px; font-size: 15px; color: #9fb4dd; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid #2a3550; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #1d2740; color: #9fb4dd; font-weight: 600; }
+  textarea, select, input { background: #0f1420; color: #dbe2f0; border: 1px solid #34415f;
+           border-radius: 4px; padding: 4px 6px; font-family: ui-monospace, monospace; }
+  textarea { width: 100%; }
+  button { background: #2b5cb8; color: #fff; border: 0; border-radius: 4px;
+           padding: 5px 12px; cursor: pointer; }
+  button:hover { background: #3a6fd0; }
+  button.warn { background: #8a4b1f; }
+  button.ghost { background: #34415f; }
+  .ok { color: #5fd08a; } .bad { color: #ff7b72; } .dim { color: #8fa1c4; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+  .pill.on { background: #144d2e; color: #6fe3a1; }
+  .pill.off { background: #5a2323; color: #ff9d94; }
+  .msg { font-size: 12px; margin-top: 4px; max-width: 220px; }
+  .ports { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .portcard { background: #131b2d; border: 1px solid #2a3550; border-radius: 6px; padding: 10px 12px; }
+  .portcard h3 { margin: 0 0 8px; font-size: 14px; }
+  .log { max-height: 220px; overflow-y: auto; }
+  .log table th, .log table td { padding: 3px 6px; font-size: 12px; }
+  #events { max-height: 180px; overflow-y: auto; font-size: 12px; }
+  #events div { padding: 2px 0; border-bottom: 1px dashed #243050; }
+  .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .row label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: #8fa1c4; }
+  code { background: #0f1420; padding: 1px 5px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>组播转发联调页</h1>
+  <span class="kv">组播地址 <b id="group">-</b></span>
+  <span class="kv">续报间隔 <b id="ri">-</b>s</span>
+  <span class="kv">订阅超时 <b id="to">-</b>s</span>
+  <span class="kv">接入口 <b id="ing">-</b></span>
+  <span class="kv" id="conn"></span>
+  <span style="flex:1"></span>
+  <button class="ghost" onclick="resetStats()">清空计数与日志</button>
+</header>
+<main>
+  <section>
+    <h2>① 终端名单（整份生效；校验失败沿用原名单）</h2>
+    <table>
+      <thead><tr>
+        <th>终端</th><th>出口</th><th>模式</th><th>源地址名单（每行一个或用逗号分隔）</th>
+        <th>操作</th><th>订阅状态</th><th>最近续报</th><th>续报开关</th>
+      </tr></thead>
+      <tbody id="termBody"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>② 源试发（任意模拟 IPv4 源地址，连续编号包）</h2>
+    <div class="row">
+      <label>模拟源地址<input id="f-src" value="10.0.0.8" size="14"></label>
+      <label>接入口<select id="f-ing"><option value="A">A</option><option value="B">B</option></select></label>
+      <label>间隔 ms<input id="f-int" type="number" value="500" min="10" style="width:90px"></label>
+      <label>数量（0=连续）<input id="f-cnt" type="number" value="0" min="0" style="width:90px"></label>
+      <button onclick="addSender()">开始试发</button>
+      <span class="msg" id="senderMsg"></span>
+    </div>
+    <table style="margin-top:10px">
+      <thead><tr><th>#</th><th>源地址</th><th>接入口</th><th>间隔</th><th>目标数量</th><th>已发</th><th>状态</th><th></th></tr></thead>
+      <tbody id="senderBody"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>③ 出口实收（每包按收包时刻的完整订阅状态转发，任一有效订阅接受即转一份）</h2>
+    <div class="ports" id="portCards"></div>
+  </section>
+
+  <section>
+    <h2>④ 事件</h2>
+    <div id="events"></div>
+  </section>
+</main>
+<script>
+let lastState = null;
+let built = false;
+
+function fmtTs(ts) {
+  if (ts == null) return '-';
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString('zh-CN', {hour12: false}) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
+async function post(path, body) {
+  const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                               body: JSON.stringify(body || {})});
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  return {status: r.status, body: j};
+}
+
+function buildTermRows(st) {
+  const tb = document.getElementById('termBody');
+  tb.innerHTML = '';
+  for (const name of Object.keys(st.terminals).sort()) {
+    const t = st.terminals[name];
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td><b>' + name + '</b></td><td>' + t.port + '</td>' +
+      '<td><select id="mode-' + name + '">' +
+        '<option value="include">只收名单内（白名单）</option>' +
+        '<option value="exclude">只收名单外（黑名单）</option>' +
+      '</select></td>' +
+      '<td><textarea id="src-' + name + '" rows="3" spellcheck="false"></textarea></td>' +
+      '<td><button onclick="applyFilter(\'' + name + '\')">整份应用</button>' +
+        '<div class="msg" id="msg-' + name + '"></div></td>' +
+      '<td id="sub-' + name + '"></td>' +
+      '<td id="lr-' + name + '"></td>' +
+      '<td><button class="warn" id="rep-' + name + '" onclick="toggleReport(\'' + name + '\')"></button></td>';
+    tb.appendChild(tr);
+    document.getElementById('mode-' + name).value = t.mode;
+    document.getElementById('src-' + name).value = t.sources.join('\n');
+  }
+}
+
+async function applyFilter(name) {
+  const mode = document.getElementById('mode-' + name).value;
+  const text = document.getElementById('src-' + name).value;
+  const sources = text.split(/[\s,;]+/).filter(s => s.length > 0);
+  const r = await post('/api/terminal/' + name + '/filter', {mode: mode, sources: sources});
+  const el = document.getElementById('msg-' + name);
+  el.textContent = r.body.message || '';
+  el.className = 'msg ' + (r.body.ok ? 'ok' : 'bad');
+  refresh();
+}
+
+async function toggleReport(name) {
+  const t = lastState.terminals[name];
+  await post('/api/terminal/' + name + '/reporting', {enabled: !t.reporting});
+  refresh();
+}
+
+async function addSender() {
+  const body = {src: document.getElementById('f-src').value,
+                ingress: document.getElementById('f-ing').value,
+                interval_ms: Number(document.getElementById('f-int').value),
+                count: Number(document.getElementById('f-cnt').value)};
+  const r = await post('/api/senders', body);
+  const el = document.getElementById('senderMsg');
+  el.textContent = r.body.ok ? ('已启动 #' + r.body.id) : (r.body.message || '失败');
+  el.className = 'msg ' + (r.body.ok ? 'ok' : 'bad');
+  refresh();
+}
+
+async function stopSender(id) { await post('/api/senders/' + id + '/stop'); refresh(); }
+async function resetStats() { await post('/api/reset'); refresh(); }
+
+function update(st) {
+  document.getElementById('group').textContent = st.group;
+  document.getElementById('ri').textContent = (st.meta && st.meta.report_interval) || '-';
+  document.getElementById('to').textContent = st.sub_timeout;
+  document.getElementById('ing').textContent =
+    Object.entries(st.ingress).map(([n, i]) => n + '(收' + i.rx + '/弃' + i.ignored + ')').join(' ');
+
+  for (const [name, t] of Object.entries(st.terminals)) {
+    const sub = document.getElementById('sub-' + name);
+    if (t.active) sub.innerHTML = '<span class="pill on">有效</span>';
+    else if (t.last_report_ago == null) sub.innerHTML = '<span class="pill off">未报到</span>';
+    else sub.innerHTML = '<span class="pill off">已超时</span>';
+    document.getElementById('lr-' + name).textContent =
+      t.last_report_ago == null ? '-' : t.last_report_ago + 's 前';
+    document.getElementById('rep-' + name).textContent = t.reporting ? '停止续报' : '恢复续报';
+  }
+
+  const sb = document.getElementById('senderBody');
+  sb.innerHTML = st.senders.map(s =>
+    '<tr><td>' + s.id + '</td><td><code>' + s.src + '</code></td><td>' + s.ingress + '</td>' +
+    '<td>' + s.interval_ms + 'ms</td><td>' + (s.count || '连续') + '</td><td>' + s.sent + '</td>' +
+    '<td>' + (s.running ? '<span class="ok">发送中</span>' : '<span class="dim">已停</span>') + '</td>' +
+    '<td>' + (s.running ? '<button class="warn" onclick="stopSender(' + s.id + ')">停止</button>' : '') +
+    '</td></tr>').join('');
+
+  const pc = document.getElementById('portCards');
+  pc.innerHTML = Object.entries(st.ports).map(([pname, p]) => {
+    const terms = p.terminals.map(t => {
+      const ts = st.terminals[t];
+      const cls = ts.active ? 'on' : 'off';
+      return '<span class="pill ' + cls + '">' + t + ' 收' + (p.term_rx[t] || 0) + '</span>';
+    }).join(' ');
+    const rows = p.rx.map(r =>
+      '<tr><td>' + fmtTs(r.ts) + '</td><td><code>' + r.src + '</code></td>' +
+      '<td>#' + r.seq + '</td><td>' + (r.ingress || '-') + '</td></tr>').join('');
+    return '<div class="portcard"><h3>出口 ' + pname +
+      ' <span class="dim">实收 ' + p.rx_count + ' / 转发 ' + p.tx_count + '</span></h3>' +
+      '<div style="margin-bottom:6px">' + terms + '</div>' +
+      '<div class="log"><table><thead><tr><th>时间</th><th>源</th><th>序号</th><th>接入口</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div></div>';
+  }).join('');
+
+  document.getElementById('events').innerHTML = st.events.map(e =>
+    '<div><span class="dim">' + fmtTs(e.ts) + '</span> ' + e.text + '</div>').join('');
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/state');
+    const st = await r.json();
+    lastState = st;
+    if (!built) { buildTermRows(st); built = true; }
+    update(st);
+    document.getElementById('conn').textContent = '';
+  } catch (e) {
+    document.getElementById('conn').textContent = '连接失败';
+  }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

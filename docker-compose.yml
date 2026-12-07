@@ -1,0 +1,11 @@
+services:
+  mcast-lab:
+    build: .
+    image: mcast-lab:local
+    ports:
+      - "8080:8080"
+    environment:
+      GROUP: "239.10.10.10"     # 终端共同选收的组播地址
+      REPORT_INTERVAL: "2"      # 终端续报间隔（秒）
+      SUB_TIMEOUT: "6"          # 续报超时（秒），超时撤掉该终端订阅
+    restart: unless-stopped
