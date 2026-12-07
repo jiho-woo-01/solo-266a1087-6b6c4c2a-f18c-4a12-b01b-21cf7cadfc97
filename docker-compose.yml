@@ -8,4 +8,9 @@ services:
       GROUP: "239.10.10.10"     # 终端共同选收的组播地址
       REPORT_INTERVAL: "2"      # 终端续报间隔（秒）
       SUB_TIMEOUT: "6"          # 续报超时（秒），超时撤掉该终端订阅
+      # P1 模拟视频流量整形（仅对按原订阅选中 P1 的模拟视频试发包生效；
+      # P2 与普通试发仍走原直发路径）
+      P1_SHAPER_MIN_INTERVAL_MS: "200"  # P1 最短发包间隔（毫秒）
+      P1_SHAPER_QUEUE_CAP: "8"          # P1 待发包数上限（整形队列容量）
+      P1_SHAPER_DROP: "new"             # 队满策略：new=弃新到包，queued=弃最早排队包
     restart: unless-stopped

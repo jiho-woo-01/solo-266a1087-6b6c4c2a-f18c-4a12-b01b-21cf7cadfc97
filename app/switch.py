@@ -35,6 +35,8 @@ class Switch:
         self.terminals = {}
         # 出口：addr / terminals[] / rx 日志 / 计数
         self.ports = {}
+        # 出口整形器（当前仅 P1）：PortShaper，只处理模拟视频试发流量
+        self.shapers = {}
         # 接入口：addr / rx / ignored
         self.ingress = {}
         self.events = deque(maxlen=log_len)
@@ -63,6 +65,16 @@ class Switch:
                 "port": port, "mode": "include", "sources": set(),
                 "last_report": None, "active": False, "reporting": True,
             }
+
+    def add_shaper(self, port_name, min_interval_s, queue_cap, drop_policy):
+        """给出口挂整形队列（如 P1）。未挂整形器的出口（P2）永远走直发。"""
+        from .shaper import PortShaper
+        if port_name not in self.ports:
+            raise ValueError(f"未知出口 {port_name}")
+        sh = PortShaper(self, port_name, min_interval_s, queue_cap, drop_policy)
+        with self.lock:
+            self.shapers[port_name] = sh
+        return sh
 
     # ---------------- 事件 ----------------
     def _event(self, kind, text):
@@ -150,18 +162,37 @@ class Switch:
                     if sub["active"] and self._accepts(sub, src):
                         targets.append(pname)
                         break
+            out = dict(msg)
+            out["src"] = src
+            out["ingress"] = ingress_name
+            # 按原订阅选中的出口才计数；P1 的模拟视频包再进入整形队列
             for pname in targets:
                 self.ports[pname]["tx_count"] += 1
-        out = dict(msg)
-        out["src"] = src
-        out["ingress"] = ingress_name
-        out["fwd_ts"] = _now()
+                sh = self.shapers.get(pname)
+                if sh is not None and out.get("video"):
+                    # 入队/舍弃均在整形器内完成；enqueue 会唤醒节拍线程
+                    sh.enqueue(out)
+                else:
+                    # P2、以及未挂整形器/普通试发：原直发路径
+                    out["fwd_ts"] = _now()
+                    self._send_one(pname, out)
+
+    # ---------------- 实际发出（直发或整形器出队均走这里） ----------------
+    def _send_one(self, pname, out):
+        out = dict(out)
+        out.setdefault("fwd_ts", _now())
         data = json.dumps(out).encode()
-        for pname in targets:
-            try:
-                self._send_sock.sendto(data, self.ports[pname]["addr"])
-            except OSError:
-                pass
+        try:
+            self._send_sock.sendto(data, self.ports[pname]["addr"])
+        except OSError:
+            pass
+
+    def port_send(self, pname, msg):
+        """供整形器在锁外调用：补转发时刻并发到出口。"""
+        with self.lock:
+            if pname not in self.ports:
+                return
+        self._send_one(pname, msg)
 
     # ---------------- 出口实收记录 ----------------
     def _port_rx_loop(self, pname, sock):
@@ -184,7 +215,13 @@ class Switch:
                 port["rx"].appendleft({
                     "ts": _now(), "src": msg.get("src"),
                     "seq": msg.get("seq"), "ingress": msg.get("ingress"),
+                    "task": msg.get("task"), "frame": msg.get("frame"),
+                    "vgroup": msg.get("vgroup"),
                 })
+                sh = self.shapers.get(pname)
+                if sh is not None and msg.get("video") and msg.get("task") is not None:
+                    # 仅整形流量（模拟视频）按试发任务记录近期实收
+                    sh.record_rx(msg)
 
     # ---------------- 控制口 / 接入口 ----------------
     def _control_loop(self, sock):
@@ -257,9 +294,13 @@ class Switch:
             self._socks.append(s)
             self._spawn(self._port_rx_loop, pname, s)
         self._spawn(self._sweep_loop)
+        for sh in self.shapers.values():
+            sh.start()
 
     def stop(self):
         self._stop.set()
+        for sh in self.shapers.values():
+            sh.stop()
         for s in self._socks:
             try:
                 s.close()
@@ -281,6 +322,8 @@ class Switch:
                 i["rx"] = 0
                 i["ignored"] = 0
             self.events.clear()
+            for sh in self.shapers.values():
+                sh.reset()
 
     def state(self):
         with self.lock:
@@ -297,11 +340,13 @@ class Switch:
                 }
             ports = {}
             for pname, p in self.ports.items():
+                sh = self.shapers.get(pname)
                 ports[pname] = {
                     "terminals": list(p["terminals"]),
                     "rx_count": p["rx_count"], "tx_count": p["tx_count"],
                     "term_rx": dict(p["term_rx"]),
                     "rx": list(p["rx"])[:50],
+                    "shaper": None if sh is None else sh.state(),
                 }
             ingress = {n: {"rx": i["rx"], "ignored": i["ignored"]}
                        for n, i in self.ingress.items()}

@@ -41,7 +41,9 @@ def create_app(switch, senders, meta=None):
         try:
             sid = senders.create(body.get("src", ""), body.get("ingress", ""),
                                  body.get("interval_ms", 500),
-                                 body.get("count", 0))
+                                 body.get("count", 0),
+                                 video=bool(body.get("video", False)),
+                                 group_size=body.get("group_size", 0))
         except Exception as e:
             return jsonify({"ok": False, "message": str(e)}), 400
         return jsonify({"ok": True, "id": sid})

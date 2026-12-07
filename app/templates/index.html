@@ -68,28 +68,38 @@
   </section>
 
   <section>
-    <h2>② 源试发（任意模拟 IPv4 源地址，连续编号包）</h2>
+    <h2>② 源试发（任意模拟 IPv4 源地址，连续编号包；模拟视频每组首包为关键帧）</h2>
     <div class="row">
       <label>模拟源地址<input id="f-src" value="10.0.0.8" size="14"></label>
       <label>接入口<select id="f-ing"><option value="A">A</option><option value="B">B</option></select></label>
+      <label>模式<select id="f-mode" onchange="onModeChange()">
+        <option value="normal">普通试发（直发）</option>
+        <option value="video">模拟视频（P1 整形）</option>
+      </select></label>
+      <label id="wrap-gs">每组包数（首包关键帧）<input id="f-gs" type="number" value="4" min="2" style="width:120px"></label>
       <label>间隔 ms<input id="f-int" type="number" value="500" min="10" style="width:90px"></label>
       <label>数量（0=连续）<input id="f-cnt" type="number" value="0" min="0" style="width:90px"></label>
       <button onclick="addSender()">开始试发</button>
       <span class="msg" id="senderMsg"></span>
     </div>
     <table style="margin-top:10px">
-      <thead><tr><th>#</th><th>源地址</th><th>接入口</th><th>间隔</th><th>目标数量</th><th>已发</th><th>状态</th><th></th></tr></thead>
+      <thead><tr><th>#</th><th>源地址</th><th>接入口</th><th>模式</th><th>每组包数</th><th>间隔</th><th>目标数量</th><th>已发</th><th>状态</th><th></th></tr></thead>
       <tbody id="senderBody"></tbody>
     </table>
   </section>
 
   <section>
-    <h2>③ 出口实收（每包按收包时刻的完整订阅状态转发，任一有效订阅接受即转一份）</h2>
+    <h2>③ P1 整形队列（仅模拟视频、且按订阅选中 P1 的包入队；按试发任务各自判断）</h2>
+    <div id="shaperBox" class="dim">P1 未挂整形器</div>
+  </section>
+
+  <section>
+    <h2>④ 出口实收（每包按收包时刻的完整订阅状态转发，任一有效订阅接受即转一份）</h2>
     <div class="ports" id="portCards"></div>
   </section>
 
   <section>
-    <h2>④ 事件</h2>
+    <h2>⑤ 事件</h2>
     <div id="events"></div>
   </section>
 </main>
@@ -152,11 +162,20 @@ async function toggleReport(name) {
   refresh();
 }
 
+function onModeChange() {
+  const video = document.getElementById('f-mode').value === 'video';
+  document.getElementById('wrap-gs').style.opacity = video ? '1' : '0.4';
+  document.getElementById('f-gs').disabled = !video;
+}
+
 async function addSender() {
+  const video = document.getElementById('f-mode').value === 'video';
   const body = {src: document.getElementById('f-src').value,
                 ingress: document.getElementById('f-ing').value,
                 interval_ms: Number(document.getElementById('f-int').value),
-                count: Number(document.getElementById('f-cnt').value)};
+                count: Number(document.getElementById('f-cnt').value),
+                video: video,
+                group_size: video ? Number(document.getElementById('f-gs').value) : 0};
   const r = await post('/api/senders', body);
   const el = document.getElementById('senderMsg');
   el.textContent = r.body.ok ? ('已启动 #' + r.body.id) : (r.body.message || '失败');
@@ -187,10 +206,14 @@ function update(st) {
   const sb = document.getElementById('senderBody');
   sb.innerHTML = st.senders.map(s =>
     '<tr><td>' + s.id + '</td><td><code>' + s.src + '</code></td><td>' + s.ingress + '</td>' +
+    '<td>' + (s.video ? '<span class="pill on">模拟视频</span>' : '<span class="pill off">普通</span>') + '</td>' +
+    '<td>' + (s.video ? s.group_size : '-') + '</td>' +
     '<td>' + s.interval_ms + 'ms</td><td>' + (s.count || '连续') + '</td><td>' + s.sent + '</td>' +
     '<td>' + (s.running ? '<span class="ok">发送中</span>' : '<span class="dim">已停</span>') + '</td>' +
     '<td>' + (s.running ? '<button class="warn" onclick="stopSender(' + s.id + ')">停止</button>' : '') +
     '</td></tr>').join('');
+
+  renderShaper(st);
 
   const pc = document.getElementById('portCards');
   pc.innerHTML = Object.entries(st.ports).map(([pname, p]) => {
@@ -201,16 +224,58 @@ function update(st) {
     }).join(' ');
     const rows = p.rx.map(r =>
       '<tr><td>' + fmtTs(r.ts) + '</td><td><code>' + r.src + '</code></td>' +
-      '<td>#' + r.seq + '</td><td>' + (r.ingress || '-') + '</td></tr>').join('');
+      '<td>#' + r.seq + '</td><td>' + (r.ingress || '-') + '</td>' +
+      '<td>' + frameTag(r) + '</td><td>' + (r.task != null ? ('#' + r.task) : '-') + '</td></tr>').join('');
     return '<div class="portcard"><h3>出口 ' + pname +
       ' <span class="dim">实收 ' + p.rx_count + ' / 转发 ' + p.tx_count + '</span></h3>' +
       '<div style="margin-bottom:6px">' + terms + '</div>' +
-      '<div class="log"><table><thead><tr><th>时间</th><th>源</th><th>序号</th><th>接入口</th></tr></thead>' +
+      '<div class="log"><table><thead><tr><th>时间</th><th>源</th><th>序号</th><th>接入口</th><th>帧</th><th>任务</th></tr></thead>' +
       '<tbody>' + rows + '</tbody></table></div></div>';
   }).join('');
 
   document.getElementById('events').innerHTML = st.events.map(e =>
     '<div><span class="dim">' + fmtTs(e.ts) + '</span> ' + e.text + '</div>').join('');
+}
+
+function frameTag(r) {
+  if (!r.frame) return '';
+  return r.frame === 'key'
+    ? '<span class="pill on">关键</span>'
+    : '<span class="pill off">差分</span>';
+}
+
+function renderShaper(st) {
+  const box = document.getElementById('shaperBox');
+  const p1 = st.ports && st.ports.P1;
+  const sh = p1 && p1.shaper;
+  if (!sh) { box.className = 'dim'; box.textContent = 'P1 未挂整形器'; return; }
+  const dropText = sh.drop_policy === 'new' ? '队满弃新到包' : '队满弃最早排队包';
+  let html = '<div class="dim" style="margin-bottom:8px">最短发包间隔 <b class="ok">' +
+    (sh.min_interval_s * 1000) + ' ms</b> ｜ 待发包上限 <b class="ok">' + sh.queue_cap +
+    '</b> ｜ 队满策略 <b class="ok">' + dropText +
+    '</b> ｜ 当前排队 <b>' + sh.queue_len + '</b> ｜ 累计入队 ' + sh.total_enq +
+    ' / 出队发出 ' + sh.total_sent + ' / 整形丢弃 ' + sh.total_drop + '</div>';
+  if (!sh.tasks.length) {
+    html += '<div class="dim">暂无模拟视频试发任务（普通试发与 P2 不进入本队列）</div>';
+    box.innerHTML = html;
+    return;
+  }
+  html += '<table><thead><tr><th>试发任务 #</th><th>源地址</th><th>接入口</th>' +
+    '<th>P1 近期实收包号</th><th>实收/丢弃</th><th>整形丢弃包号（原因）</th></tr></thead><tbody>';
+  for (const t of sh.tasks) {
+    const rx = t.rx_seqs.map(r => '#' + r.seq + (r.frame ? '(' + (r.frame === 'key' ? 'I' : 'P') + ')' : '')).join(' ');
+    const drop = t.drop_seqs.map(r => '#' + r.seq +
+      (r.frame ? '(' + (r.frame === 'key' ? 'I' : 'P') + ')' : '') +
+      '<span class="bad">[' + (r.reason === 'dep' ? '依赖前序帧已弃' :
+        (r.reason === 'full-new' ? '队满弃新' : '队满弃排队')) + ']</span>').join(' ');
+    html += '<tr><td><b>#' + t.task + '</b></td><td><code>' + (t.src || '-') + '</code></td>' +
+      '<td>' + (t.ingress || '-') + '</td>' +
+      '<td style="font-family:ui-monospace,monospace;font-size:12px">' + (rx || '-') + '</td>' +
+      '<td><span class="ok">' + t.rx_count + '</span> / <span class="bad">' + t.drop_count + '</span></td>' +
+      '<td style="font-family:ui-monospace,monospace;font-size:12px">' + (drop || '-') + '</td></tr>';
+  }
+  html += '</tbody></table>';
+  box.innerHTML = html;
 }
 
 async function refresh() {
@@ -225,6 +290,7 @@ async function refresh() {
     document.getElementById('conn').textContent = '连接失败';
   }
 }
+onModeChange();
 refresh();
 setInterval(refresh, 1000);
 </script>
